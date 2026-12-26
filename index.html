@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Fruit Merge</title>
+<meta name="claude:search" content="A fruit merging physics puzzle, similar to Suika or the watermelon game. Drop cute-faced fruits into a jar, merge matching pairs into bigger ones and keep the pile below the red line. Works with touch, mouse or keyboard.">
+<link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;700&display=swap" rel="stylesheet">
+<style>
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);--bg:#cdeee0;--ink:#173f37;--panel:#fff;--jar:#fffaf0;--wood:#c9813f;color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#10302b;--ink:#e8fff5;--panel:#1c453d;--jar:#f7ecd8;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#10302b;--ink:#e8fff5;--panel:#1c453d;--jar:#f7ecd8;color-scheme:dark}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden}
+body{background:var(--bg);color:var(--ink);font-family:Fredoka,system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;gap:8px;padding:8px;user-select:none;-webkit-user-select:none}
+header{width:100%;max-width:440px;display:flex;gap:8px;align-items:stretch}
+.box{background:var(--panel);border-radius:16px;padding:6px 12px;flex:1;font-size:13px}
+.box b{display:block;font-size:24px;font-variant-numeric:tabular-nums}
+#next{display:block;width:34px;height:34px}
+button{font:700 16px Fredoka,system-ui,sans-serif;border:0;border-radius:16px;background:var(--panel);color:var(--ink);padding:0 12px;cursor:pointer}
+#wrap{flex:1;min-height:0;width:100%;display:flex;align-items:center;justify-content:center;position:relative}
+#game{touch-action:none;background:var(--jar);border:6px solid var(--wood);border-top-width:0;border-radius:4px 4px 28px 28px}
+#over{position:absolute;inset:0;margin:auto;width:min(280px,90%);height:max-content;background:var(--panel);border-radius:24px;padding:24px;text-align:center;box-shadow:0 12px 40px #0006}
+#over[hidden]{display:none}
+#over h2{font-size:30px}#over p{margin:8px 0 16px;font-size:18px}
+#over button{background:#e63950;color:#fff;padding:12px 24px}
+#chain{display:block;width:100%;max-width:440px;height:34px}
+</style>
+</head>
+<body>
+<header>
+  <div class="box">Score<b id="score">0</b></div>
+  <div class="box">Best<b id="best">0</b></div>
+  <div class="box">Next<canvas id="next" width="68" height="68"></canvas></div>
+  <button id="mute" aria-label="Toggle sound">Sound on</button>
+</header>
+<div id="wrap">
+  <canvas id="game" aria-label="Fruit jar. Drag to aim, release to drop. Arrow keys and space also work."></canvas>
+  <div id="over" hidden><h2>Game over</h2><p id="final"></p><button id="again">Play again</button></div>
+</div>
+<canvas id="chain" width="880" height="68" aria-label="Merge order: cherry to watermelon"></canvas>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/matter-js/0.19.0/matter.min.js"></script>
+<script>
+const {Engine,Bodies,Body,Composite,Events}=Matter;
+const W=400,H=600,LINE=90,DROP_Y=45,STEP=1000/120,TAU=Math.PI*2;
+// name, radius, color, light color, points
+const F=[
+ ['Cherry',16,'#d7193f','#ff6b81',2],
+ ['Strawberry',23,'#f43f4f','#ff8a80',5],
+ ['Orange',32,'#ff8c1a','#ffc15e',10],
+ ['Apple',42,'#c9283e','#ff7b6b',20],
+ ['Mango',53,'#ffb000','#ffe066',40],
+ ['Pineapple',66,'#e8a317','#ffdc5e',80],
+ ['Watermelon',84,'#1f8a43','#69c96b',160]
+];
+const $=id=>document.getElementById(id);
+const cv=$('game'),ctx=cv.getContext('2d');
+let engine,fruits,parts,pops,queue,score,aim=W/2,cur,nxt,cool,over,aiming=false,dpr=1,scale=1;
+let best=0;try{best=+localStorage.getItem('fruitMergeBest')||0}catch(e){}
+
+/* ---------- sound ---------- */
+let ac,muted=false;
+function audio(){try{ac=ac||new (window.AudioContext||window.webkitAudioContext)();if(ac.state!=='running')ac.resume()}catch(e){}}
+function tone(f1,f2,dur,type='sine',vol=.2,delay=0){
+  if(!ac||muted)return;
+  const t=ac.currentTime+delay,o=ac.createOscillator(),g=ac.createGain();
+  o.type=type;o.frequency.setValueAtTime(f1,t);o.frequency.exponentialRampToValueAtTime(f2,t+dur);
+  g.gain.setValueAtTime(vol,t);g.gain.exponentialRampToValueAtTime(.001,t+dur);
+  o.connect(g).connect(ac.destination);o.start(t);o.stop(t+dur);
+}
+
+/* ---------- drawing ---------- */
+function circle(c,x,y,r,col){c.fillStyle=col;c.beginPath();c.arc(x,y,r,0,TAU);c.fill()}
+function leaf(c,x,y,rx,ry,a){c.fillStyle='#2f9e44';c.beginPath();c.ellipse(x,y,rx,ry,a,0,TAU);c.fill()}
+function drawFruit(c,i,x,y,r,angle=0,worried=false){
+  const [,,col,light]=F[i];
+  c.save();c.translate(x,y);c.rotate(angle);
+  const g=c.createRadialGradient(-r*.35,-r*.4,r*.1,0,0,r);
+  g.addColorStop(0,light);g.addColorStop(1,col);
+  circle(c,0,0,r,g);
+  c.save();c.beginPath();c.arc(0,0,r,0,TAU);c.clip();
+  if(i===1)for(let k=0;k<10;k++){const a=k*TAU/10;circle(c,Math.cos(a)*r*.7,Math.sin(a)*r*.7,r*.06,'#ffe58a')}
+  if(i===2)for(let k=0;k<12;k++){const a=k*2.4;circle(c,Math.cos(a)*r*.75,Math.sin(a)*r*.75,r*.035,'#d96a00')}
+  c.lineWidth=r*.045;
+  if(i===5){c.strokeStyle='#b7740c';for(let k=-3;k<=3;k++){const o=k*r*.42;c.beginPath();c.moveTo(o-r,-r);c.lineTo(o+r,r);c.moveTo(o+r,-r);c.lineTo(o-r,r);c.stroke()}}
+  if(i===6){c.strokeStyle='#0f5c2b';c.lineWidth=r*.12;for(let k=-2;k<=2;k++){c.beginPath();c.moveTo(0,-r);c.quadraticCurveTo(k*r*.8,0,0,r);c.stroke()}}
+  c.restore();
+  // stems and leaves
+  c.strokeStyle='#6b4423';c.lineWidth=Math.max(2,r*.08);c.lineCap='round';
+  if(i===0||i===3||i===4){c.beginPath();c.moveTo(0,-r*.8);c.quadraticCurveTo(0,-r*1.15,r*.25,-r*1.2);c.stroke();leaf(c,r*.35,-r*.93,r*.28,r*.13,-.4)}
+  if(i===1||i===2)for(let k=-1;k<=1;k++)leaf(c,k*r*.25,-r*.88,r*.12,r*.28,k*.9);
+  if(i===5)for(let k=-2;k<=2;k++)leaf(c,k*r*.14,-r*(1.05-Math.abs(k)*.07),r*.09,r*.32,k*.35);
+  // face
+  const ey=r*.02,ex=r*.3;
+  if(i===6)circle(c,0,r*.17,r*.52,'#8fdc8a88');
+  for(const s of[-1,1]){
+    circle(c,s*ex,ey,r*.12,'#2b1620');circle(c,s*ex-r*.04,ey-r*.04,r*.045,'#fff');
+    circle(c,s*r*.53,r*.23,r*.11,'#ff5c8a77');
+  }
+  c.strokeStyle='#2b1620';c.lineWidth=Math.max(1.5,r*.06);c.beginPath();
+  if(worried)c.arc(0,r*.38,r*.1,0,TAU);else c.arc(0,r*.18,r*.15,.15*Math.PI,.85*Math.PI);
+  c.stroke();c.restore();
+}
+
+/* ---------- game ---------- */
+const randomType=()=>[0,0,0,0,1,1,1,2,2,3][Math.random()*10|0];
+function reset(){
+  engine=Engine.create({gravity:{y:1.1},positionIterations:8,velocityIterations:6});
+  const wall=(x,y,w,h)=>Bodies.rectangle(x,y,w,h,{isStatic:true,friction:.4});
+  Composite.add(engine.world,[wall(W/2,H+50,W+200,100),wall(-50,H/2-300,100,H+700),wall(W+50,H/2-300,100,H+700)]);
+  const collide=e=>{for(const {bodyA:a,bodyB:b} of e.pairs)
+    if(a.type_!==undefined&&a.type_===b.type_&&!a.gone&&!b.gone){a.gone=b.gone=true;queue.push([a,b])}};
+  Events.on(engine,'collisionStart',collide);Events.on(engine,'collisionActive',collide);
+  fruits=[];parts=[];pops=[];queue=[];score=0;cool=0;over=false;aiming=false;
+  cur=randomType();nxt=randomType();
+  $('over').hidden=true;hud();
+}
+function addFruit(i,x,y){
+  const b=Bodies.circle(x,y,F[i][1],{restitution:.12,friction:.35,frictionStatic:.6,density:.001},40);
+  Object.assign(b,{type_:i,age:0,danger:0,born:1});
+  fruits.push(b);Composite.add(engine.world,b);return b;
+}
+function remove(b){Composite.remove(engine.world,b);fruits.splice(fruits.indexOf(b),1)}
+function hud(){
+  $('score').textContent=score;
+  if(score>best){best=score;try{localStorage.setItem('fruitMergeBest',best)}catch(e){}}
+  $('best').textContent=best;
+  const n=$('next').getContext('2d');n.clearRect(0,0,68,68);
+  drawFruit(n,nxt,34,38,[18,22,26,28][nxt]);
+}
+function merge(a,b){
+  const i=a.type_,x=(a.position.x+b.position.x)/2,y=(a.position.y+b.position.y)/2;
+  const vx=(a.velocity.x+b.velocity.x)/2,vy=(a.velocity.y+b.velocity.y)/2;
+  remove(a);remove(b);
+  let gain=500,col=F[i][2];
+  if(i<6){
+    const r=F[i+1][1];
+    const f=addFruit(i+1,Math.min(W-r,Math.max(r,x)),Math.min(H-r,y));
+    Body.setVelocity(f,{x:vx,y:vy-1});f.born=0;f.age=.5;
+    gain=F[i+1][4];col=F[i+1][3];
+  }
+  score+=gain;hud();
+  for(let k=0;k<14+i*4;k++){const an=Math.random()*TAU,s=60+Math.random()*220;
+    parts.push({x,y,vx:Math.cos(an)*s,vy:Math.sin(an)*s,r:2+Math.random()*(3+i),life:1,col:k%4?col:'#fff'})}
+  pops.push({x,y,r:F[i][1],life:1,text:'+'+gain,col:F[i][2]});
+  const base=520*Math.pow(.86,i);
+  tone(base*.6,base*1.6,.14,'sine',.3);tone(base*1.5,base*2,.18,'triangle',.12,.07);
+}
+function clampAim(x){const r=F[cur][1];return Math.min(W-r-1,Math.max(r+1,x))}
+function drop(){
+  if(over||cool>0)return;
+  addFruit(cur,clampAim(aim),DROP_Y);tone(300,140,.09,'sine',.15);
+  cur=nxt;nxt=randomType();cool=.55;hud();
+}
+function end(){
+  over=true;
+  $('final').textContent='Score '+score+'. Best '+best+'.';
+  $('over').hidden=false;
+  [392,330,262,196].forEach((f,k)=>tone(f,f*.9,.25,'triangle',.2,k*.18));
+}
+function step(dt){
+  cool-=dt;
+  Engine.update(engine,STEP);
+  queue.splice(0).forEach(([a,b])=>merge(a,b));
+  for(const f of fruits){
+    f.age+=dt;f.born=Math.min(1,f.born+dt*4);
+    f.danger=f.age>1&&f.position.y-F[f.type_][1]<LINE?f.danger+dt:0;
+    if(f.danger>=3){end();break}
+  }
+}
+function render(dt,t){
+  ctx.setTransform(scale*dpr,0,0,scale*dpr,0,0);
+  ctx.clearRect(0,0,W,H);
+  const danger=Math.max(0,...fruits.map(f=>f.danger));
+  if(danger){ctx.fillStyle=`rgba(230,30,60,${.1+.08*Math.sin(t/90)})`;ctx.fillRect(0,0,W,LINE)}
+  ctx.strokeStyle='#e61e3c';ctx.lineWidth=3;ctx.setLineDash([10,8]);
+  ctx.beginPath();ctx.moveTo(0,LINE);ctx.lineTo(W,LINE);ctx.stroke();ctx.setLineDash([]);
+  if(!over){
+    const x=clampAim(aim);
+    ctx.fillStyle='#17372f33';ctx.fillRect(x-1,DROP_Y,2,H);
+    ctx.globalAlpha=cool>0?.35:1;drawFruit(ctx,cur,x,DROP_Y,F[cur][1]);ctx.globalAlpha=1;
+  }
+  for(const f of fruits){
+    const s=f.born, pop=1+2.7*Math.pow(s-1,3)+1.7*Math.pow(s-1,2); // overshoot ease
+    drawFruit(ctx,f.type_,f.position.x,f.position.y,F[f.type_][1]*(.5+.5*pop),f.angle,f.danger>0);
+  }
+  parts=parts.filter(p=>(p.life-=dt*1.6)>0);
+  for(const p of parts){p.vy+=500*dt;p.x+=p.vx*dt;p.y+=p.vy*dt;ctx.globalAlpha=p.life;circle(ctx,p.x,p.y,p.r*p.life,p.col)}
+  pops=pops.filter(p=>(p.life-=dt*1.5)>0);
+  ctx.textAlign='center';ctx.font='700 24px Fredoka,system-ui,sans-serif';
+  for(const p of pops){
+    ctx.globalAlpha=p.life;ctx.strokeStyle=p.col;ctx.lineWidth=5*p.life;
+    ctx.beginPath();ctx.arc(p.x,p.y,p.r+(1-p.life)*50,0,TAU);ctx.stroke();
+    ctx.lineWidth=4;ctx.strokeStyle='#fff';const y=p.y-(1-p.life)*45;
+    ctx.strokeText(p.text,p.x,y);ctx.fillStyle='#173f37';ctx.fillText(p.text,p.x,y);
+  }
+  ctx.globalAlpha=1;
+  if(danger){ctx.fillStyle='#c4122f';ctx.fillText(Math.ceil(3-danger),W/2,LINE+30)}
+}
+
+/* ---------- input and layout ---------- */
+function move(e){const b=cv.getBoundingClientRect();aim=(e.clientX-b.left-cv.clientLeft)/scale}
+cv.addEventListener('pointerdown',e=>{e.preventDefault();audio();aiming=true;try{cv.setPointerCapture(e.pointerId)}catch(_){}move(e)});
+cv.addEventListener('pointermove',e=>{if(aiming||e.pointerType==='mouse')move(e)});
+cv.addEventListener('pointerup',e=>{audio();if(!aiming)return;aiming=false;move(e);drop()});
+cv.addEventListener('pointercancel',()=>aiming=false);
+addEventListener('keydown',e=>{
+  if(e.key==='ArrowLeft')aim=clampAim(aim)-15;
+  else if(e.key==='ArrowRight')aim=clampAim(aim)+15;
+  else if((e.key===' '||e.key==='ArrowDown')&&e.target.tagName!=='BUTTON'){e.preventDefault();audio();drop()}
+});
+$('mute').onclick=()=>{muted=!muted;$('mute').textContent=muted?'Sound off':'Sound on'};
+$('again').onclick=()=>{audio();reset()};
+function resize(){
+  const w=$('wrap');
+  scale=Math.max(.2,Math.min((w.clientWidth-12)/W,(w.clientHeight-6)/H));
+  dpr=Math.min(devicePixelRatio||1,2);
+  cv.style.width=W*scale+12+'px';cv.style.height=H*scale+6+'px';
+  cv.width=W*scale*dpr;cv.height=H*scale*dpr;
+}
+new ResizeObserver(resize).observe($('wrap'));
+const ch=$('chain').getContext('2d');
+F.forEach((f,i)=>drawFruit(ch,i,70+i*123,38,13+i*3));
+
+let last=performance.now(),acc=0;
+function loop(t){
+  const dt=Math.min(.05,(t-last)/1000);last=t;acc+=dt*1000;
+  while(acc>=STEP){if(!over)step(STEP/1000);acc-=STEP}
+  render(dt,t);requestAnimationFrame(loop);
+}
+reset();resize();requestAnimationFrame(loop);
+</script>
+</body>
+</html>
